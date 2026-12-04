@@ -1445,7 +1445,7 @@ extends MinecraftInstance {
         GL14.glBlendFuncSeparate(770, 771, 1, 0);
         GL11.glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
         mc.getTextureManager().bindTexture(iResourceLocation);
-        RenderUtils.drawModalRectWithCustomSizedTexture(n, n2, 0.0f, 0.0f, n3, -1, n3, -1);
+        RenderUtils.drawModalRectWithCustomSizedTexture(n, n2, 0.0f, 0.0f, n3, n4, n3, n4);
         GL11.glDepthMask((boolean)true);
         GL11.glDisable(3042);
         GL11.glEnable(2929);

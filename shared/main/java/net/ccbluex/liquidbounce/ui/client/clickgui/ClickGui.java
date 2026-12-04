@@ -152,9 +152,11 @@ extends WrappedGuiScreen {
                 RenderUtils.drawRect(0, scaledResolution.func_78328_b(), scaledResolution.func_78326_a(), scaledResolution.func_78328_b() - this.scroll, -804253680);
             }
         }
+        GlStateManager.func_179109_b(0.0f, (float)-this.scroll, 0.0f);
         GlStateManager.func_179118_c();
         RenderUtils.drawImage(this.hudIcon, 9, this.representedScreen.getHeight() - 41, 32, 32);
         GlStateManager.func_179141_d();
+        GlStateManager.func_179109_b(0.0f, (float)this.scroll, 0.0f);
         String iterator2 = ((String)((ClickGUI)Objects.requireNonNull(LiquidBounce.moduleManager.getModule(ClickGUI.class))).animationValue.get()).toLowerCase();
         int n4 = -1;
         switch (((String)((Object)iterator2)).hashCode()) {

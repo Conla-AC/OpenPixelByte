@@ -62,6 +62,8 @@ extends MinecraftInstance {
             return;
         }
         int n6 = (Integer)((ClickGUI)Objects.requireNonNull(LiquidBounce.moduleManager.getModule(ClickGUI.class))).maxElementsValue.get();
+        this.scroll = Math.max(0, Math.min(this.scroll, Math.max(0, this.elements.size() - n6)));
+        this.dragged = this.scroll;
         if (this.drag) {
             n5 = this.x2 + n;
             n4 = this.y2 + n2;
@@ -73,7 +75,7 @@ extends MinecraftInstance {
             }
         }
         this.elementsHeight = this.getElementsHeight() - 1;
-        if (this.elements.size() >= n6) {
+        if (this.elements.size() > n6) {
             n3 = 1;
             {}
         } else {
@@ -143,29 +145,18 @@ extends MinecraftInstance {
         }
     }
 
-    public boolean handleScroll(int n, int n2, int n3) {
-        int n4 = (Integer)((ClickGUI)Objects.requireNonNull(LiquidBounce.moduleManager.getModule(ClickGUI.class))).maxElementsValue.get();
-        if (n >= this.getX() && n <= this.getX() + 100 && n2 >= this.getY() && Panel.aezFwVJESCEJOCuU(n2, (float)(this.getY() + 19) + this.elementsHeight) <= 0) {
-            if (n3 < 0 && this.scroll < this.elements.size() - -1) {
+    public boolean handleScroll(int mouseX, int mouseY, int wheel) {
+        int maxElements = (Integer)((ClickGUI)Objects.requireNonNull(LiquidBounce.moduleManager.getModule(ClickGUI.class))).maxElementsValue.get();
+        if (mouseX >= this.getX() && mouseX <= this.getX() + this.getWidth()
+                && mouseY >= this.getY() && mouseY <= this.getY() + 19 + this.elementsHeight) {
+            int maxScroll = Math.max(0, this.elements.size() - maxElements);
+            this.scroll = Math.max(0, Math.min(this.scroll, maxScroll));
+            if (wheel < 0 && this.scroll < maxScroll) {
                 ++this.scroll;
-                if (this.scroll < 0) {
-                    this.scroll = 0;
-                    {}
-                }
-            } else if (n3 > 0) {
+            } else if (wheel > 0 && this.scroll > 0) {
                 --this.scroll;
-                if (this.scroll < 0) {
-                    this.scroll = 0;
-                }
             }
-            if (n3 < 0) {
-                if (this.dragged < this.elements.size() - -1) {
-                    ++this.dragged;
-                    {}
-                }
-            } else if (n3 > 0 && this.dragged >= 1) {
-                --this.dragged;
-            }
+            this.dragged = this.scroll;
             return true;
         }
         return false;
