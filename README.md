@@ -23,4 +23,4 @@
 
 ## R.I.P Hyt
 
-![图片占位](../image1.png)
+![HYTRIP](./image1.png)
