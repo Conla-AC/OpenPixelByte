@@ -1,0 +1,70 @@
+// Restricted constructor scheduling. Applied only to explicit, validated plans.
+// Java 8 cannot express capture writes before super; do not move parent callbacks.
+import org.objectweb.asm.*
+import org.objectweb.asm.tree.*
+
+buildscript {
+    dependencies {
+        classpath files(rootProject.file('gradle/lib/asm-9.8.jar'), rootProject.file('gradle/lib/asm-tree-9.8.jar'))
+    }
+}
+
+ext.restoreCaptureOrder = { byte[] input, List<String[]> plans ->
+    def c = new ClassNode()
+    new ClassReader(input).accept(c, 0)
+    plans.findAll { it[0] == c.name }.each { row ->
+        if (row.length != 6 || row[2] != c.superName) throw new GradleException('Invalid capture plan ' + c.name)
+        def methods = c.methods.findAll { it.name == '<init>' && it.desc == row[1] }
+        if (methods.size() != 1) throw new GradleException('Missing capture constructor ' + c.name)
+        def m = methods[0]
+        if (!m.tryCatchBlocks.isEmpty()) throw new GradleException('Capture constructor has handlers')
+        def slots = [:]
+        int slot = 1
+        Type.getArgumentTypes(m.desc).each { t -> slots[slot] = t; slot += t.size }
+        def captures = new InsnList()
+        def fields = [] as Set
+        row[4].split(',').each { entry ->
+            def pair = entry.split(':', -1)
+            if (pair.length != 2 || !fields.add(pair[0])) throw new GradleException('Duplicate/invalid capture')
+            int index = Integer.parseInt(pair[1])
+            def type = slots[index]
+            def field = c.fields.find { it.name == pair[0] }
+            if (type == null || field == null || field.desc != type.descriptor || (field.access & (Opcodes.ACC_FINAL | Opcodes.ACC_STATIC)) != Opcodes.ACC_FINAL) throw new GradleException('Capture type mismatch')
+            captures.add(new VarInsnNode(Opcodes.ALOAD, 0))
+            captures.add(new VarInsnNode(type.getOpcode(Opcodes.ILOAD), index))
+            captures.add(new FieldInsnNode(Opcodes.PUTFIELD, c.name, field.name, field.desc))
+        }
+        def parent = new InsnList()
+        parent.add(new VarInsnNode(Opcodes.ALOAD, 0))
+        def forwards = row[5] ? row[5].split(',').collect { Integer.parseInt(it) } : []
+        def parentTypes = Type.getArgumentTypes(row[3])
+        if (parentTypes.length != forwards.size()) throw new GradleException('Parent argument count')
+        forwards.eachWithIndex { index, i ->
+            def type = slots[index]
+            if (type == null || type != parentTypes[i]) throw new GradleException('Parent argument type')
+            parent.add(new VarInsnNode(type.getOpcode(Opcodes.ILOAD), index))
+        }
+        parent.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, c.superName, '<init>', row[3], false))
+        def key = { i ->
+            if (i instanceof VarInsnNode) return 'v:' + i.opcode + ':' + i.var
+            if (i instanceof FieldInsnNode) return 'f:' + i.opcode + ':' + i.owner + ':' + i.name + ':' + i.desc
+            if (i instanceof MethodInsnNode) return 'm:' + i.opcode + ':' + i.owner + ':' + i.name + ':' + i.desc + ':' + i.itf
+            return 'i:' + i.opcode
+        }
+        def actual = m.instructions.toArray().findAll { it.opcode >= 0 }.collect(key)
+        def a = captures.toArray().collect(key), b = parent.toArray().collect(key)
+        def end = ['i:' + Opcodes.RETURN]
+        if (actual != b + a + end && actual != a + b + end) throw new GradleException('Unexpected effects in capture constructor ' + c.name)
+        m.instructions.clear()
+        m.instructions.add(captures)
+        m.instructions.add(parent)
+        m.instructions.add(new InsnNode(Opcodes.RETURN))
+        m.localVariables?.clear()
+        m.visibleLocalVariableAnnotations?.clear()
+        m.invisibleLocalVariableAnnotations?.clear()
+        m.maxStack = Math.max(3, 1 + parentTypes.sum(0) { it.size })
+    }
+    def writer = new ClassWriter(0)
+    c.accept(writer)
+    return writer.toByteArray()
+}

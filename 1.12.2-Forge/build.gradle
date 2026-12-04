@@ -1,0 +1,290 @@
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.FieldVisitor
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+import org.objectweb.asm.Handle
+
+buildscript {
+    dependencies {
+        classpath fileTree(dir: '../gradle/lib', include: ['asm-*.jar'])
+    }
+}
+
+apply plugin: 'java'
+
+group = 'net.ccbluex'
+version = 'b8-recovered'
+sourceCompatibility = 1.8
+targetCompatibility = 1.8
+
+sourceSets {
+    main {
+        java.srcDirs = ['src/main/java', '../shared/main/java']
+        resources.srcDirs = ['../shared/main/resources']
+    }
+}
+
+dependencies {
+    // javac-only facade: DefaultConstructorMarker and Kotlin synthetic $default APIs.
+    // Never package this facade; the original runtime is packaged below.
+    compileOnly files('../libs/00-compile-visibility.jar')
+    compileOnly fileTree(dir: '../libs', include: ['*.jar', 'compile/*.jar'], exclude: ['bootstrap-app-api.jar', '00-compile-visibility.jar'])
+}
+
+// Compatibility task for archived verification commands; no Kotlin sources are compiled.
+tasks.register('compileRecoveryKotlin')
+
+compileJava {
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-proc:none']
+    options.compilerArgs += ['-Xmaxerrs', '100', '-Xlint:-options']
+    options.fork = true
+    options.forkOptions.memoryMaximumSize = '2g'
+    javaCompiler = javaToolchains.compilerFor {
+        languageVersion = JavaLanguageVersion.of(8)
+    }
+    destinationDirectory = layout.buildDirectory.dir('classes/java/raw')
+}
+
+apply from: rootProject.file('gradle/capture-order.gradle')
+
+def finalJavaOutput = layout.buildDirectory.dir('classes/java/main')
+def restoreSourceAbi = tasks.register('restoreSourceAbi', Sync) {
+    dependsOn tasks.named('compileJava')
+    from tasks.named('compileJava').flatMap { it.destinationDirectory }
+    into finalJavaOutput
+    def captureOrderFile = rootProject.file('gradle/constructor-capture-order.tsv')
+    inputs.file(captureOrderFile)
+    inputs.file(rootProject.file('gradle/capture-order.gradle'))
+    def syntheticAbi = rootProject.file('gradle/abi-synthetic.tsv')
+    if (syntheticAbi.exists()) inputs.file(syntheticAbi)
+    def referenceAbi = rootProject.file('gradle/recovered-reference-metadata.tsv')
+    def captureAbi = rootProject.file('gradle/recovered-capture-metadata.tsv')
+    def singletonAbi = rootProject.file('gradle/recovered-singleton-metadata.tsv')
+    def sourceClassAbi = rootProject.file('gradle/recovered-class-metadata.tsv')
+    def classAccessAbi = rootProject.file('gradle/abi-class-access.tsv')
+    def fieldAccessAbi = rootProject.file('gradle/abi-field-access.tsv')
+    [singletonAbi, sourceClassAbi, classAccessAbi, fieldAccessAbi].findAll { it.exists() }.each { inputs.file(it) }
+    if (referenceAbi.exists()) inputs.file(referenceAbi)
+    if (captureAbi.exists()) inputs.file(captureAbi)
+    def methodAccessAbi = rootProject.file('gradle/abi-method-access.tsv')
+    if (methodAccessAbi.exists()) inputs.file(methodAccessAbi)
+    doLast {
+        def capturePlans = captureOrderFile.readLines('UTF-8').findAll { !it.trim().isEmpty() }.collect { it.split('\t', -1) }
+        def syntheticMethods = syntheticAbi.exists() ? syntheticAbi.readLines('UTF-8').findAll { !it.trim().isEmpty() }.toSet() : [] as Set
+        def referenceMetadata = [:]
+        def originalMethodAccess = [:]
+        def originalClassAccess = [:]
+        def originalFields = [:]
+        if (classAccessAbi.exists()) classAccessAbi.readLines('UTF-8').findAll { !it.trim().isEmpty() }.each { line ->
+            def fields = line.split('\t', -1)
+            if (fields.length != 2) throw new GradleException('Invalid class access metadata')
+            originalClassAccess[fields[0]] = Integer.parseInt(fields[1])
+        }
+        if (fieldAccessAbi.exists()) fieldAccessAbi.readLines('UTF-8').findAll { !it.trim().isEmpty() }.each { line ->
+            def fields = line.split('\t', -1)
+            if (fields.length != 5) throw new GradleException('Invalid field metadata')
+            originalFields[fields[0] + '\t' + fields[1] + '\t' + fields[2]] = fields
+        }
+        if (methodAccessAbi.exists()) methodAccessAbi.readLines('UTF-8').findAll { !it.trim().isEmpty() }.each { line ->
+            def fields = line.split('\t', -1)
+            if (fields.length != 4) throw new GradleException('Invalid method access metadata')
+            originalMethodAccess[fields[0] + '\t' + fields[1] + '\t' + fields[2]] = Integer.parseInt(fields[3])
+        }
+        def classMetadataLines = [referenceAbi, captureAbi, singletonAbi, sourceClassAbi].findAll { it.exists() }.collectMany { it.readLines('UTF-8') }
+        classMetadataLines.findAll { !it.trim().isEmpty() }.each { line ->
+            def fields = line.split('\t', -1)
+            if (fields.length != 9) throw new GradleException('Invalid recovered reference metadata')
+            referenceMetadata[fields[0]] = fields
+        }
+        fileTree(finalJavaOutput).matching { include '**/*.class' }.each { classFile ->
+            def reader = new ClassReader(classFile.bytes)
+            def writer = new ClassWriter(0)
+            boolean[] changed = [false]
+            boolean[] booleanCallback = [false]
+            boolean[] unitCallback = [false]
+            def booleanDescriptors = new LinkedHashSet<String>()
+            def erasedHooks = new LinkedHashSet<String>()
+            def allMethods = new LinkedHashSet<String>()
+            reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                    allMethods.add(name + desc)
+                    if (name.startsWith('recoveryErasedHook_') && desc == '(Ljava/lang/Object;Ljava/lang/Object;)V') erasedHooks.add(name.substring('recoveryErasedHook_'.length()))
+                    if (name == 'recoveryBooleanInvokePrimitive' && (desc == '()Z' || desc == '(Ljava/lang/Object;)Z')) { booleanCallback[0] = true; booleanDescriptors.add(desc) }
+                    if (name == 'recoveryUnitInvokePrimitive' && desc == '()V') unitCallback[0] = true
+                    return null
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+            def rules = [
+                [owner: 'net/ccbluex/liquidbounce/script/Script', alias: 'importScript', original: 'import', descriptor: '(Ljava/lang/String;)V'],
+                [owner: 'net/ccbluex/liquidbounce/injection/backend/BlockImpl', alias: 'setBlockBoundsBasedOnStateBody', original: 'setBlockBoundsBasedOnState', descriptor: '(Lnet/ccbluex/liquidbounce/api/minecraft/world/IWorld;Lnet/ccbluex/liquidbounce/api/minecraft/util/WBlockPos;)Ljava/lang/Void;']
+            ]
+            def visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+                @Override
+                void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                    def metadata = referenceMetadata[name]
+                    def originalAccess = originalClassAccess[name]
+                    if (originalAccess != null) { access = originalAccess; changed[0] = true }
+                    super.visit(version, access, name, metadata != null && metadata[1] ? metadata[1] : signature, superName, interfaces)
+                }
+                @Override
+                FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
+                    def metadata = originalFields[reader.className + '\t' + name + '\t' + descriptor]
+                    if (metadata != null) { access = Integer.parseInt(metadata[3]); signature = metadata[4] ?: null; changed[0] = true }
+                    return super.visitField(access, name, descriptor, signature, value)
+                }
+                @Override
+                void visitSource(String source, String debug) {
+                    def metadata = referenceMetadata[reader.className]
+                    super.visitSource(metadata != null && metadata[2] ? metadata[2] : source, debug)
+                }
+                @Override
+                void visitOuterClass(String owner, String name, String descriptor) {
+                    if (!referenceMetadata.containsKey(reader.className)) super.visitOuterClass(owner, name, descriptor)
+                }
+                @Override
+                void visitInnerClass(String name, String outerName, String innerName, int access) {
+                    if (name != reader.className || !referenceMetadata.containsKey(name)) super.visitInnerClass(name, outerName, innerName, access)
+                }
+                @Override
+                void visitEnd() {
+                    def metadata = referenceMetadata[reader.className]
+                    if (metadata != null) {
+                        if (metadata[3]) super.visitOuterClass(metadata[3], metadata[4] ?: null, metadata[5] ?: null)
+                        if (metadata[8]) super.visitInnerClass(metadata[0], metadata[6] ?: null, metadata[7] ?: null, Integer.parseInt(metadata[8]))
+                        changed[0] = true
+                    }
+                    super.visitEnd()
+                }
+                @Override
+                MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                    def originalAccess = originalMethodAccess[reader.className + '\t' + name + '\t' + desc]
+                    if (originalAccess != null) { access = originalAccess; changed[0] = true }
+                    if (name == 'invoke' && desc == '()Ljava/lang/Object;' && (unitCallback[0] || booleanDescriptors.contains('()Z'))) {
+                        access |= Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC
+                        changed[0] = true
+                    }
+                    if (name == 'invoke' && desc == '(Ljava/lang/Object;)Ljava/lang/Object;' && booleanDescriptors.contains('(Ljava/lang/Object;)Z')) {
+                        access |= Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC
+                        changed[0] = true
+                    }
+                    if (erasedHooks.contains(name)) {
+                        if (desc == '(Ljava/lang/Object;Ljava/lang/Object;)V') {
+                            if ((access & Opcodes.ACC_BRIDGE) == 0) throw new GradleException('Expected a generated bridge at ' + reader.className + '.' + name)
+                            changed[0] = true
+                            return null
+                        }
+                        def boxedPairs = [I: 'Integer', F: 'Float', D: 'Double', Z: 'Boolean']
+                        for (entry in boxedPairs) {
+                            if (allMethods.contains(name + '(' + entry.key + entry.key + ')V') && desc == '(Ljava/lang/' + entry.value + ';Ljava/lang/' + entry.value + ';)V') {
+                                changed[0] = true
+                                return null
+                            }
+                        }
+                    }
+                    if (booleanCallback[0] && name == 'invoke' && desc == '()Ljava/lang/Boolean;') {
+                        changed[0] = true
+                        return null
+                    }
+                    if (unitCallback[0] && name == 'invoke' && desc == '()Lkotlin/Unit;') {
+                        changed[0] = true
+                        return null
+                    }
+                    if (syntheticMethods.contains(reader.className + '\t' + name + '\t' + desc)) {
+                        access |= Opcodes.ACC_SYNTHETIC
+                        changed[0] = true
+                    }
+                    def restoredName = name
+                    if (name.startsWith('recoveryErasedHook_') && desc == '(Ljava/lang/Object;Ljava/lang/Object;)V') {
+                        restoredName = name.substring('recoveryErasedHook_'.length())
+                        access |= Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC
+                        changed[0] = true
+                    }
+                    if (name == 'recoveryBooleanInvokePrimitive' && booleanDescriptors.contains(desc)) {
+                        restoredName = 'invoke'
+                        changed[0] = true
+                    }
+                    if (unitCallback[0] && name == 'recoveryUnitInvokePrimitive' && desc == '()V') {
+                        restoredName = 'invoke'
+                        changed[0] = true
+                    }
+                    def rule = rules.find { it.owner == reader.className && it.alias == name && it.descriptor == desc }
+                    if (rule != null) {
+                        restoredName = rule.original
+                        changed[0] = true
+                    }
+                    if (reader.className == 'net/ccbluex/liquidbounce/injection/backend/BlockImpl' && name == 'setBlockBoundsBasedOnState' && desc == '(Lnet/ccbluex/liquidbounce/api/minecraft/world/IWorld;Lnet/ccbluex/liquidbounce/api/minecraft/util/WBlockPos;)V') {
+                        access |= Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC
+                        changed[0] = true
+                    }
+                    def delegate = super.visitMethod(access, restoredName, desc, signature, exceptions)
+                    return new MethodVisitor(Opcodes.ASM9, delegate) {
+                        @Override
+                        void visitMethodInsn(int opcode, String target, String calledName, String calledDesc, boolean isInterface) {
+                            if (target == reader.className && calledName == 'recoveryBooleanInvokePrimitive' && booleanDescriptors.contains(calledDesc)) {
+                                calledName = 'invoke'
+                                changed[0] = true
+                            }
+                            if (target == reader.className && calledName.startsWith('recoveryErasedHook_') && calledDesc == '(Ljava/lang/Object;Ljava/lang/Object;)V') {
+                                calledName = calledName.substring('recoveryErasedHook_'.length())
+                                changed[0] = true
+                            }
+                            if (booleanCallback[0] && target == reader.className && calledName == 'invoke' && calledDesc == '()Ljava/lang/Boolean;') {
+                                super.visitMethodInsn(opcode, target, 'invoke', '()Z', isInterface)
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, 'java/lang/Boolean', 'valueOf', '(Z)Ljava/lang/Boolean;', false)
+                                changed[0] = true
+                                return
+                            }
+                            if (unitCallback[0] && target == reader.className && calledName == 'recoveryUnitInvokePrimitive' && calledDesc == '()V') {
+                                calledName = 'invoke'
+                                changed[0] = true
+                            }
+                            if (unitCallback[0] && target == reader.className && calledName == 'invoke' && calledDesc == '()Lkotlin/Unit;') {
+                                super.visitMethodInsn(opcode, target, 'invoke', '()V', isInterface)
+                                super.visitFieldInsn(Opcodes.GETSTATIC, 'kotlin/Unit', 'INSTANCE', 'Lkotlin/Unit;')
+                                changed[0] = true
+                                return
+                            }
+                            def callRule = rules.find { it.owner == target && it.alias == calledName && it.descriptor == calledDesc }
+                            if (callRule != null) {
+                                calledName = callRule.original
+                                changed[0] = true
+                            }
+                            super.visitMethodInsn(opcode, target, calledName, calledDesc, isInterface)
+                        }
+                        @Override
+                        void visitLdcInsn(Object value) {
+                            def handleRule = value instanceof Handle ? rules.find { it.owner == value.owner && it.alias == value.name && it.descriptor == value.desc } : null
+                            if (handleRule != null) {
+                                value = new Handle(value.tag, value.owner, handleRule.original, value.desc, value.isInterface())
+                                changed[0] = true
+                            }
+                            super.visitLdcInsn(value)
+                        }
+                    }
+                }
+            }
+            reader.accept(visitor, 0)
+            def bytes = changed[0] ? writer.toByteArray() : classFile.bytes
+            if (capturePlans.any { it[0] == reader.className }) bytes = restoreCaptureOrder(bytes, capturePlans)
+            classFile.bytes = bytes
+        }
+    }
+}
+sourceSets.main.output.classesDirs.setFrom(
+    files(finalJavaOutput).builtBy(restoreSourceAbi)
+)
+
+processResources {
+    exclude 'META-INF/MANIFEST.MF'
+}
+
+jar {
+    manifest.from('../shared/main/resources/META-INF/MANIFEST.MF')
+    from { zipTree('../libs/runtime-bundled.jar') }
+}
+
+// Native 1.12.2 code uses the SEARGE names already present in the supplied JAR.
+// Supply an SRG-mapped Forge/Minecraft development classpath in libs/compile.

@@ -1,0 +1,6 @@
+group = 'net.ccbluex'
+version = 'b8-recovered'
+
+task build {
+    dependsOn ':1.12.2-Forge:build'
+}
